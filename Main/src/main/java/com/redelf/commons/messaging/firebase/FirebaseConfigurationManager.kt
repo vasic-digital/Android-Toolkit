@@ -5,10 +5,12 @@ import com.google.firebase.remoteconfig.FirebaseRemoteConfig
 import com.google.firebase.remoteconfig.FirebaseRemoteConfigSettings
 import com.redelf.commons.context.ContextualManager
 import com.redelf.commons.defaults.ResourceDefaults
+import com.redelf.commons.extensions.CountDownLatch
 import com.redelf.commons.extensions.recordException
 import com.redelf.commons.loading.Loadable
 import com.redelf.commons.logging.Console
-import java.util.concurrent.CountDownLatch
+import com.redelf.commons.management.DataPushResult
+import com.redelf.commons.obtain.OnObtain
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -35,11 +37,30 @@ object FirebaseConfigurationManager :
 
     override fun isLoaded() = isLazyReady()
 
-    override fun reset(): Boolean {
+    override fun reset(arg: String, callback: OnObtain<Boolean?>) {
 
-        loaded.set(false)
+        super.reset(
 
-        return super.reset()
+            "${getWho()}.reset(from='$arg')",
+
+            object : OnObtain<Boolean?> {
+
+                override fun onCompleted(data: Boolean?) {
+
+                    if (data == true) {
+
+                        loaded.set(false)
+                    }
+
+                    callback.onCompleted(data == true)
+                }
+
+                override fun onFailure(error: Throwable) {
+
+                    callback.onFailure(error)
+                }
+            }
+        )
     }
 
     override fun load() {
@@ -54,7 +75,7 @@ object FirebaseConfigurationManager :
 
         Console.log("$LOG_TAG Config params fetching")
 
-        val latch = CountDownLatch(1)
+        val latch = CountDownLatch(1, "FirebaseConfigurationManager.load")
 
         remoteConfig.fetchAndActivate()
             .addOnCompleteListener { task ->
@@ -77,25 +98,45 @@ object FirebaseConfigurationManager :
 
                     Console.log("$LOG_TAG Config params obtained: $all")
 
-                    try {
+                    val newMap = FirebaseConfiguration()
+                    newMap.putAll(all)
 
-                        val newMap = FirebaseConfiguration()
-                        newMap.putAll(all)
-                        pushData(newMap)
+                    apply(
 
-                    } catch (e: IllegalStateException) {
+                        newMap,
 
-                        recordException(e)
-                    }
+                        "remoteConfig.fetchAndActivate.success",
 
-                    latch.countDown()
+                        false,
+
+                        object : OnObtain<DataPushResult?> {
+
+                            override fun onCompleted(data: DataPushResult?) {
+
+                                loaded.set(true)
+
+                                latch.countDown()
+                            }
+
+                            override fun onFailure(error: Throwable) {
+
+                                recordException(error)
+
+                                loaded.set(true)
+
+                                latch.countDown()
+                            }
+                        }
+                    )
 
                 } else {
 
                     Console.error("$LOG_TAG Config params update failed")
-                }
 
-                loaded.set(true)
+                    loaded.set(true)
+
+                    latch.countDown()
+                }
 
             }.addOnFailureListener {
 
@@ -114,7 +155,8 @@ object FirebaseConfigurationManager :
 
             } else {
 
-                val e = TimeoutException("Timeout-ed while waiting for firebase manager to load data")
+                val e =
+                    TimeoutException("Timeout-ed while waiting for firebase manager to load data")
 
                 recordException(e)
 

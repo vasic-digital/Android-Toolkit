@@ -15,7 +15,7 @@ class DefaultApiServiceDefaultResponseHandler<T> : ApiServiceResponseHandler<T>(
 
     override fun onResponse(
 
-        response: Response<T>?,
+        response: Response<T?>?,
         callback: OnObtain<T?>,
         useExpectedCodes: Boolean,
         additionalExpectedCodes: List<Int>
@@ -24,52 +24,58 @@ class DefaultApiServiceDefaultResponseHandler<T> : ApiServiceResponseHandler<T>(
 
         val body = response?.body()
         val code = response?.code() ?: 0
-
         val combinedExpectedCodes = expectedCodes + additionalExpectedCodes
 
-        val ok = (response?.isSuccessful == true && body != null) ||
-                (useExpectedCodes && combinedExpectedCodes.contains(code))
+        when {
 
-        if (code == 401) {
+            code == 401 -> {
 
-            val e = CredentialsInvalidException()
-            callback.onFailure(e)
-
-        } else if (ok) {
-
-            if (useExpectedCodes) {
-
-                callback.onCompleted(null)
-
-            } else {
-
-                body?.let {
-
-                    callback.onCompleted(it)
-                }
+                callback.onFailure(CredentialsInvalidException())
             }
 
-        } else {
+            code in 500..599 -> {
 
-            if (additionalExpectedCodes.contains(code)) {
+                callback.onFailure(IOException("Internal Server Error with code $code"))
+            }
+
+            response?.isSuccessful == true && body != null -> {
+
+                callback.onCompleted(body)
+            }
+
+            useExpectedCodes && combinedExpectedCodes.contains(code) -> {
 
                 callback.onCompleted(null)
+            }
 
-            } else {
+            additionalExpectedCodes.contains(code) -> {
 
-                val e = if (DEBUG.get()) {
+                callback.onCompleted(null)
+            }
 
-                    val loc = response?.raw()?.request?.url ?: ""
-                    val codeStr = code.toString()
+            else -> {
 
-                    IOException("Response is not successful $codeStr $loc".trim())
+                val error = if (DEBUG.get()) {
+
+                    val url = response?.raw()?.request?.url
+
+                    val errorBody = try {
+
+                        response?.errorBody()?.string()
+
+                    } catch (e: IOException) {
+
+                        "Unable to read error body: ${e.message}"
+                    }
+
+                    IOException("Request failed with code $code\nURL: $url\nError: $errorBody")
 
                 } else {
 
-                    IOException("Response is not successful")
+                    IOException("Request failed with code $code")
                 }
 
-                callback.onFailure(e)
+                callback.onFailure(error)
             }
         }
     }

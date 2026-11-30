@@ -2,7 +2,7 @@ plugins {
 
     id 'com.android.application'
     id 'kotlin-android'
-    id("com.google.devtools.ksp") version "2.1.10-1.0.31"
+    id("com.google.devtools.ksp") version "2.2.20-2.0.2"
 
     // FIXME:
     //    id 'org.jetbrains.kotlin.plugin.compose' version "2.0.0"
@@ -10,13 +10,13 @@ plugins {
 
 android {
 
-    compileSdk 35
+    compileSdk 36
     namespace 'com.redelf.app.demo.datamanager'
 
     defaultConfig {
 
         minSdk 28
-        targetSdk 35
+        targetSdk 36
         // ATM-975 §11.4.111 — monotonic per-release versionCode (env
         // ATMOSPHERE_VERSION_CODE / gradle property atmosphereVersionCode
         // from scripts/build.sh), safe fallback to 1 when unset.

@@ -9,9 +9,11 @@ import com.redelf.commons.application.BaseApplication
 import com.redelf.commons.application.OnClearFromRecentService
 import com.redelf.commons.data.Empty
 import com.redelf.commons.extensions.exec
+import com.redelf.commons.extensions.isInForeground
 import com.redelf.commons.extensions.recordException
 import com.redelf.commons.logging.Console
 import com.redelf.commons.net.connectivity.Connectivity
+import com.redelf.commons.obtain.OnObtain
 import com.redelf.commons.registration.Registration
 import com.redelf.commons.versioning.Versionable
 import java.util.concurrent.atomic.AtomicBoolean
@@ -19,9 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 abstract class LazyDataManagement<T> :
 
     DataManagement<T>(),
-    Registration<Context>
-
-        where T : Versionable
+    Registration<Context> where T : Versionable
 
 {
 
@@ -51,7 +51,7 @@ abstract class LazyDataManagement<T> :
 
                 if (it.action == OnClearFromRecentService.ACTION) {
 
-                    onBackground("Termination received", sync = false)
+                    onBackground("Termination received")
                 }
             }
         }
@@ -85,7 +85,7 @@ abstract class LazyDataManagement<T> :
 
                                 if (DEBUG.get()) Console.log("$tag OK")
 
-                                onBackground(it.action ?: "", sync = false)
+                                onBackground(it.action ?: "")
 
                             } else {
 
@@ -98,7 +98,7 @@ abstract class LazyDataManagement<T> :
 
                         exec {
 
-                            onBackground(it.action ?: "", sync = false)
+                            onBackground(it.action ?: "")
                         }
                     }
                 }
@@ -121,7 +121,7 @@ abstract class LazyDataManagement<T> :
 
                 if (!conn.isNetworkAvailable(it)) {
 
-                    onBackground("Offline", sync = false)
+                    onBackground("Offline")
                 }
             }
         }
@@ -242,10 +242,20 @@ abstract class LazyDataManagement<T> :
 
     override fun isRegistered(subscriber: Context) = registered.get() && terminationRegistered.get()
 
-    @Throws(IllegalStateException::class)
-    override fun pushData(data: T, sync: Boolean) {
+    override fun apply(
+
+        data: T?,
+        from: String,
+        notify: Boolean,
+        callback: OnObtain<DataPushResult?>?
+
+    ) {
+
+        val from = "lazy.apply(from='$from').withData.withCallback"
 
         if (!isEnabled()) {
+
+            callback?.onCompleted(data = DataPushResult(from, false))
 
             return
         }
@@ -254,9 +264,18 @@ abstract class LazyDataManagement<T> :
 
             saved.set(false)
 
+            val result = DataPushResult(from, true)
+
+            callback?.onCompleted(data = result)
+
+            if (notify) {
+
+                notifyOnPushCompleted(data = result)
+            }
+
         } else {
 
-            super.pushData(data, sync)
+            super.apply(data, from, notify, callback)
         }
     }
 
@@ -272,32 +291,7 @@ abstract class LazyDataManagement<T> :
         }
     }
 
-    protected open fun isLazyReady() = isEnabled()
-
-    private fun onForeground() {
-
-        if (!isEnabled()) {
-
-            return
-        }
-
-        if (DEBUG.get()) Console.log("Application is in foreground")
-    }
-
-    protected fun forceSave(sync: Boolean) {
-
-        if (!isEnabled()) {
-
-            return
-        }
-
-        onBackground("forceSave", sync)
-    }
-
-    /*
-    * FIXME: The method is fired even we are surfing through the screens
-    */
-    private fun onBackground(from: String, sync: Boolean) {
+    fun save(from: String) {
 
         if (!isEnabled()) {
 
@@ -309,7 +303,14 @@ abstract class LazyDataManagement<T> :
             return
         }
 
-        val tag = "Lazy :: Who = '${getWho()}', From = '$from' :: BACKGROUND ::"
+        if (BaseApplication.takeContext().isInForeground()) {
+
+            return
+        }
+
+        val tag =
+            "Lazy :: Who = '${getWho()}', " +
+                    "From = '$from' :: BACKGROUND (${takeContext().getActivityCount()}) ::"
 
         if (isLazyReady()) {
 
@@ -335,36 +336,76 @@ abstract class LazyDataManagement<T> :
 
             if (DEBUG.get()) Console.log("$tag SAVING")
 
-            val data = obtain()
-            var empty: Boolean? = null
+            obtain(
 
-            if (data is Empty) {
+                object : OnObtain<T?> {
 
-                empty = data.isEmpty()
-            }
+                    override fun onCompleted(data: T?) {
 
-            data?.let {
+                        var empty: Boolean? = null
 
-                overwriteData(data)
+                        if (data is Empty) {
 
-                doPushData(it, sync = sync)
-            }
+                            empty = data.isEmpty()
+                        }
 
-            empty?.let {
+                        data?.let {
 
-                if (DEBUG.get()) Console.log("$tag SAVED :: Empty = $it")
-            }
+                            overwriteData(it)
 
-            if (empty == null) {
+                            doApply(
 
-                if (DEBUG.get()) Console.log("$tag SAVED")
-            }
+                                it,
+                                "onBackground(from='$from')",
+                                false
+                            )
+                        }
 
-        } catch (e: IllegalStateException) {
+                        empty?.let {
 
-            Console.error(tag, e)
+                            if (DEBUG.get()) Console.log("$tag SAVED :: Empty = $it")
+                        }
+
+                        if (empty == null) {
+
+                            if (DEBUG.get()) Console.log("$tag SAVED")
+                        }
+                    }
+
+                    override fun onFailure(error: Throwable) {
+
+                        recordException(error)
+                    }
+                }
+            )
+
+        } catch (e: Throwable) {
+
+            recordException(e)
         }
 
         if (DEBUG.get()) Console.log("$tag END")
+    }
+
+    protected open fun isLazyReady() = isEnabled()
+
+    private fun onForeground() {
+
+        if (!isEnabled()) {
+
+            return
+        }
+
+        if (DEBUG.get()) Console.log("Application is in foreground")
+    }
+
+    private fun onBackground(from: String) {
+
+        if (!lazySaving) {
+
+            return
+        }
+
+        save("onBackground(from='$from')")
     }
 }

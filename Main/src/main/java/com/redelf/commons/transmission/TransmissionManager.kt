@@ -19,6 +19,7 @@ import com.redelf.commons.extensions.recordException
 import com.redelf.commons.iteration.Iterable
 import com.redelf.commons.logging.Console
 import com.redelf.commons.management.DataManagement
+import com.redelf.commons.management.DataPushResult
 import com.redelf.commons.management.Management
 import com.redelf.commons.measure.Size
 import com.redelf.commons.modification.Add
@@ -153,7 +154,26 @@ abstract class TransmissionManager<T, D>(protected val dataManager: Obtain<DataM
             try {
 
                 val dManager = dataManager.obtain()
-                managedData = dManager.obtain()
+
+                dManager.obtain(
+
+                    object : OnObtain<T?> {
+
+                        override fun onCompleted(data: T?) {
+
+                            managedData = data
+
+                            onInit(true)
+                        }
+
+                        override fun onFailure(error: Throwable) {
+
+                            recordException(error)
+
+                            onInit(false)
+                        }
+                    }
+                )
 
                 connectionHandler.register(connectionCallback)
 
@@ -165,8 +185,6 @@ abstract class TransmissionManager<T, D>(protected val dataManager: Obtain<DataM
 
                 return@Runnable
             }
-
-            onInit(true)
         }
 
         try {
@@ -394,7 +412,8 @@ abstract class TransmissionManager<T, D>(protected val dataManager: Obtain<DataM
 
         if (dataEmpty()) {
 
-            Console.warning("$logTag No data to be sent yet")
+            Console.log("$logTag No data to be sent yet")
+
             setSending(false)
 
             return
@@ -518,32 +537,53 @@ abstract class TransmissionManager<T, D>(protected val dataManager: Obtain<DataM
 
     private fun persist() {
 
-        var success = false
-
         try {
 
             managedData?.let { data ->
 
-                dataManager.obtain().pushData(data)
+                dataManager.obtain().apply(
 
-                success = true
+
+                    data,
+
+                    "${getWho()}.persist",
+
+                    true,
+
+                    object : OnObtain<DataPushResult?> {
+
+                        override fun onCompleted(data: DataPushResult?) {
+
+                            val success = data?.success == true
+
+                            if (success) {
+
+                                Console.info("$logTag Data has been persisted")
+
+                            } else {
+
+                                Console.error("$logTag Data has not been persisted")
+                            }
+
+                            onPersisted(success)
+                        }
+
+                        override fun onFailure(error: Throwable) {
+
+                            recordException(error)
+
+                            onPersisted(false)
+                        }
+                    }
+                )
             }
 
         } catch (e: Throwable) {
 
             recordException(e)
+
+            onPersisted(false)
         }
-
-        if (success) {
-
-            Console.info("$logTag Data has been persisted")
-
-        } else {
-
-            Console.error("$logTag Data has not been persisted")
-        }
-
-        onPersisted(success)
     }
 
     private fun onInit(success: Boolean) {

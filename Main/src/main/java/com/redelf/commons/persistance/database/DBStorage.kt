@@ -1,109 +1,103 @@
 package com.redelf.commons.persistance.database
 
-import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
 import android.provider.BaseColumns
 import androidx.core.text.isDigitsOnly
 import com.redelf.commons.application.BaseApplication
 import com.redelf.commons.context.ContextAvailability
 import com.redelf.commons.execution.Executor
+import com.redelf.commons.extensions.CountDownLatch
 import com.redelf.commons.extensions.exec
-import com.redelf.commons.extensions.hashCodeString
 import com.redelf.commons.extensions.isEmpty
-import com.redelf.commons.extensions.isNotEmpty
 import com.redelf.commons.extensions.isOnMainThread
 import com.redelf.commons.extensions.recordException
+import com.redelf.commons.extensions.sync
 import com.redelf.commons.logging.Console
-import com.redelf.commons.persistance.SharedPreferencesStorage
+import com.redelf.commons.obtain.OnObtain
 import com.redelf.commons.persistance.base.Encryption
-import com.redelf.commons.persistance.base.Salter
 import com.redelf.commons.persistance.base.Storage
 import com.redelf.commons.persistance.encryption.NoEncryption
-import com.redelf.commons.persistance.encryption.ReverseEncryption
 import net.zetetic.database.sqlcipher.SQLiteDatabase
 import net.zetetic.database.sqlcipher.SQLiteOpenHelper
+import okio.IOException
 import java.sql.SQLException
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
-/*
-    TODO: Make sure that this is not static object
-*/
-@SuppressLint("StaticFieldLeak")
-object DBStorage : Storage<String> {
+class DBStorage private constructor(context: Context) : Storage<String> {
 
-    /*
-        TODO: Make possible for data managers to have multiple databases - each manager its own
-    */
+    companion object {
+        @Volatile
+        private var INSTANCE: DBStorage? = null
+
+        private const val KEY_CHUNK = "chunk"
+        private const val TAG = "DbStorage ::"
+        private const val KEY_CHUNKS = "chunks"
+        private const val DATABASE_VERSION = 1
+        private const val DATABASE_NAME = "sdb"
+        private const val MAX_CHUNK_SIZE = 500000 // 500KB chunks to handle large JSON safely
+        private const val MAX_SCHEDULE_SIZE = 10000
+        private const val MAX_CHUNKS_PER_KEY = 1000
+        private const val DB_OPERATION_TIMEOUT_MS = 30000L
+        private const val TABLE_ = "dt"
+        private const val COLUMN_KEY_ = "ky"
+        private const val COLUMN_VALUE_ = "ct"
+
+        fun getInstance(context: Context): DBStorage {
+
+            return INSTANCE ?: synchronized(this) {
+
+                INSTANCE ?: DBStorage(context.applicationContext).also { INSTANCE = it }
+            }
+        }
+
+        fun resetInstance() {
+
+            synchronized(this) {
+
+                INSTANCE?.shutdown()
+                INSTANCE = null
+            }
+        }
+    }
 
     val DEBUG = AtomicBoolean()
 
-    private const val KEY_CHUNK = "chunk"
-    private const val KEY_CHUNKS = "chunks"
-    private const val MAX_CHUNK_SIZE = 500
-    private const val DATABASE_VERSION = 1
-    private const val DATABASE_NAME = "sdb"
-    private const val DATABASE_NAME_SUFFIX_KEY = "DATABASE.NAME.SUFFIX.KEY"
-
-    private const val TABLE_ = "dt"
-    private const val COLUMN_KEY_ = "ky"
-    private const val COLUMN_VALUE_ = "ct"
-
     private var table = TABLE_
     private var columnKey = COLUMN_KEY_
+    private val executor = Executor.MAIN
     private var columnValue = COLUMN_VALUE_
-
-    private val executor = Executor.SINGLE
-    private var prefs: SharedPreferencesStorage? = null
+    private val processing = AtomicBoolean()
     private var enc: Encryption<String> = NoEncryption()
+    private val schedule = ConcurrentHashMap<String, String>()
+    private val scheduleAccessLock = ReentrantReadWriteLock()
+    private val dbAccessSemaphore = Semaphore(50)
+    private val appContext = context
 
-    fun getString(source: String, key: String = DATABASE_NAME, prefsKey: String = source): String {
+    private fun table() = table
 
-        var result: String = prefs?.get(prefsKey) ?: ""
+    private fun columnValue() = columnValue
 
-        if (isNotEmpty(result)) {
-
-            return result
-        }
-
-        result = source
-
-        try {
-
-            result = enc.encrypt(key, source) ?: ""
-
-        } catch (e: Throwable) {
-
-            Console.error(e)
-        }
-
-        if (prefs?.put(prefsKey, result) != true) {
-
-            Console.error("Error saving key preferences: $source")
-        }
-
-        return result
-    }
-
-    private fun table() = getString(TABLE_)
-
-    private fun columnValue() = getString(COLUMN_VALUE_)
-
-    private fun columnKey() = getString(COLUMN_KEY_)
+    private fun columnKey() = columnKey
 
     private fun sqlCreate() = "CREATE TABLE $table (" +
             "${BaseColumns._ID} INTEGER PRIMARY KEY," +
             "$columnKey TEXT," +
             "$columnValue TEXT)"
 
+
     // Note: Not used at the moment
     // private fun sqlDelete() = "DROP TABLE IF EXISTS $table"
 
-    private class DbHelper(context: Context, dbName: String) :
+    private inner class DbHelper(context: Context, dbName: String) :
 
         SQLiteOpenHelper(
 
@@ -113,7 +107,11 @@ object DBStorage : Storage<String> {
             DATABASE_VERSION
         ),
 
-        ContextAvailability<BaseApplication> {
+        ContextAvailability<BaseApplication>
+
+    {
+
+        private val helperContext = context
 
         override fun onCreate(db: SQLiteDatabase) {
 
@@ -142,12 +140,12 @@ object DBStorage : Storage<String> {
 
         override fun takeContext(): BaseApplication {
 
-            return BaseApplication.takeContext()
+            return helperContext as BaseApplication
         }
 
         fun closeDatabase() {
 
-            val latch = CountDownLatch(1)
+            val latch = CountDownLatch(1, "DbStorage.DbHelper.closeDatabase")
 
             withDb { db ->
 
@@ -161,96 +159,48 @@ object DBStorage : Storage<String> {
                 } catch (e: Throwable) {
 
                     Console.error(e)
-                }
 
-                latch.countDown()
+                } finally {
+
+                    latch.countDown()
+                }
             }
 
-            latch.await()
+            try {
+
+                if (!latch.await(DB_OPERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+
+                    Console.error("Database close operation timed out")
+                }
+
+            } catch (e: InterruptedException) {
+
+                Thread.currentThread().interrupt()
+                Console.error("Database close operation interrupted", e)
+            }
         }
     }
 
     private fun mainKey() = "$DATABASE_NAME.$DATABASE_VERSION"
 
-    private fun suffix(): String {
-
-        val noSuffix = "NA"
-        val tag = "Suffix ::"
-
-        try {
-
-            val ctx = BaseApplication.takeContext()
-            val sPrefs = ctx.getSharedPreferences(mainKey(), Context.MODE_PRIVATE)
-            val nPrefs = SharedPreferencesStorage(sPrefs)
-
-            var suffix = nPrefs.get(DATABASE_NAME_SUFFIX_KEY)
-
-            if (isEmpty(suffix)) {
-
-                suffix = "_" + System.currentTimeMillis()
-
-                if (!nPrefs.put(DATABASE_NAME_SUFFIX_KEY, suffix)) {
-
-                    Console.error("Error saving key preferences: $DATABASE_NAME_SUFFIX_KEY")
-                }
-            }
-
-            return suffix ?: noSuffix
-
-        } catch (e: SQLException) {
-
-            Console.error(tag, e.message ?: "Unknown error")
-
-            recordException(e)
-        }
-
-        return noSuffix
-    }
+    private fun suffix() = DATABASE_NAME.hashCode().toString().reversed().substring(0, 2)
 
     private fun rawName() = "${mainKey()}.${suffix()}"
 
-    private fun dbName() = getString(rawName(), prefsKey = "$DATABASE_NAME.$DATABASE_VERSION")
+    private fun dbName() = "$DATABASE_NAME.$DATABASE_VERSION"
 
-    private val dbHelper: DbHelper = DbHelper(BaseApplication.takeContext(), dbName())
+    private val dbHelper: DbHelper = DbHelper(appContext, dbName())
 
     override fun initialize(ctx: Context) {
 
-        val tag = "Initialize ::"
+        val tag = "$TAG Initialize ::"
 
         if (DEBUG.get()) Console.log("$tag START")
 
         try {
 
-            val sPrefs = ctx.getSharedPreferences(mainKey(), Context.MODE_PRIVATE)
-            val nPrefs = SharedPreferencesStorage(sPrefs)
-
-            var suffix = nPrefs.get(DATABASE_NAME_SUFFIX_KEY)
-
-            if (isEmpty(suffix)) {
-
-                suffix = "_" + System.currentTimeMillis()
-
-                if (!nPrefs.put(DATABASE_NAME_SUFFIX_KEY, suffix)) {
-
-                    Console.error("Error saving key preferences: $DATABASE_NAME_SUFFIX_KEY")
-                }
-            }
-
-            prefs = nPrefs
-
-            enc = ReverseEncryption(
-
-                object : Salter {
-
-                    override fun getSalt(): String {
-
-                        return DATABASE_NAME.reversed()
-                            .hashCode().toString().reversed().hashCodeString()
-                    }
-                }
-            )
-
             table = table()
+            enc = NoEncryption()
             columnKey = columnKey()
             columnValue = columnValue()
 
@@ -264,7 +214,6 @@ object DBStorage : Storage<String> {
         } catch (e: SQLException) {
 
             Console.error(tag, e.message ?: "Unknown error")
-
             Console.error(e)
         }
     }
@@ -293,7 +242,8 @@ object DBStorage : Storage<String> {
             return false
         }
 
-        val tag = "Put :: DO :: $key :: column_key = $columnValue :: column_value = $columnValue ::"
+        val tag =
+            "$TAG Put :: DO :: $key :: column_key = $columnValue :: column_value = $columnValue ::"
 
         val chunks = value.chunked(MAX_CHUNK_SIZE)
 
@@ -304,7 +254,16 @@ object DBStorage : Storage<String> {
 
         val chunksCount = chunks.size
 
-        doPut("${key}_$KEY_CHUNKS", chunksCount.toString())
+        if (chunksCount > MAX_CHUNKS_PER_KEY) {
+
+            Console.error("$tag Chunk count exceeds maximum allowed: $chunksCount > $MAX_CHUNKS_PER_KEY")
+            return false
+        }
+
+        if (!doSchedule("${key}_$KEY_CHUNKS", chunksCount.toString())) {
+
+            return false
+        }
 
         if (chunksCount > 1) {
 
@@ -313,26 +272,24 @@ object DBStorage : Storage<String> {
             var index = 0
             var success = true
 
-            chunks.forEach { chunk ->
+            for (chunk in chunks) {
 
-                if (success) {
+                if (!success) break
 
-                    if (doPut("${key}_${KEY_CHUNK}_$index", chunk)) {
+                if (doSchedule("${key}_${KEY_CHUNK}_$index", chunk)) {
 
-                        if (DEBUG.get()) {
+                    if (DEBUG.get()) {
 
-                            Console.log("$tag Chunk :: Written chunk = ${index + 1} / $chunksCount")
-                        }
-
-                    } else {
-
-                        Console.error("$tag Chunk :: Not written chunk = ${index + 1} / $chunksCount")
-
-                        success = false
+                        Console.log("$tag Chunk :: Written chunk = ${index + 1} / $chunksCount")
                     }
 
-                    index++
+                } else {
+
+                    Console.error("$tag Chunk :: Not written chunk = ${index + 1} / $chunksCount")
+                    success = false
                 }
+
+                index++
             }
 
             return success
@@ -341,66 +298,135 @@ object DBStorage : Storage<String> {
 
             if (DEBUG.get()) Console.log("$tag START Chunk :: No chunks")
 
-            return doPut("${key}_${KEY_CHUNK}_0", chunks[0])
+            return doSchedule("${key}_${KEY_CHUNK}_0", chunks[0])
         }
     }
 
-    override fun get(key: String?): String {
+    override fun get(key: String?, callback: OnObtain<String?>) {
 
-        if (isEmpty(key)) {
+        val tag = "$TAG Get :: Key='$key' ::"
 
-            return ""
+        if (DEBUG.get()) {
+
+            Console.log("$tag START")
         }
 
-        try {
+        exec(
 
-            var chunks = -1
-            val chunksRawValue = doGet("${key}_$KEY_CHUNKS")
-            val tag = "Get :: key = $key :: column_key = $columnValue :: column_value = $columnValue ::"
+            onRejected = { e ->
 
-            if (chunksRawValue.isNotEmpty() && chunksRawValue.isDigitsOnly()) {
-
-                chunks = chunksRawValue.toInt()
+                Console.error("$tag REJECTED")
+                callback.onFailure(e)
             }
 
-            if (chunks < 1) {
+        ) {
 
-                return ""
+            if (isEmpty(key)) {
 
-            } else if (chunks == 1) {
+                val e = IllegalArgumentException("Empty key")
+                Console.error("$tag FAILED :: Error='$e'")
+                callback.onFailure(e)
+                return@exec
+            }
 
-                if (DEBUG.get()) Console.log("$tag START :: Chunk :: No chunks")
+            if (DEBUG.get()) {
 
-                return doGet("${key}_${KEY_CHUNK}_0")
+                Console.log("$tag STARTED")
+            }
 
-            } else {
+            try {
 
-                if (DEBUG.get()) Console.log("$tag START :: Chunk :: Chunks count = $chunks")
+                if (DEBUG.get()) {
 
-                val result = StringBuilder()
-
-                for (i in 0..chunks - 1) {
-
-                    val chunked = doGet("${key}_${KEY_CHUNK}_$i")
-                    result.append(chunked)
-
-                    if (DEBUG.get()) Console.log("$tag Chunk :: Loaded chunk = ${i + 1} / $chunks")
+                    Console.log("$tag Going to call do get")
                 }
 
-                return result.toString()
+                val doGetCallback = object : OnObtain<String?> {
+
+                    override fun onCompleted(data: String?) {
+
+                        var chunks = 1
+                        val chunksRawValue = data
+
+                        val condition =
+                            chunksRawValue?.isNotEmpty() == true && chunksRawValue.isDigitsOnly()
+
+                        if (condition) {
+
+                            chunks = chunksRawValue.toInt()
+                        }
+
+                        if (chunks < 1) {
+
+                            callback.onCompleted("")
+
+                        } else if (chunks == 1) {
+
+                            if (DEBUG.get()) Console.log("$tag START :: Chunk :: No chunks")
+
+                            doGetAsync("${key}_${KEY_CHUNK}_0", callback)
+
+                        } else {
+
+                            if (DEBUG.get()) {
+
+                                Console.log("$tag START :: Chunk :: Chunks count = $chunks")
+                            }
+
+                            val result = StringBuilder()
+                            val pieces = Array<String?>(chunks) { null }
+
+                            for (i in 0 until chunks) {
+
+                                pieces[i] = doGet("${key}_${KEY_CHUNK}_$i")
+                            }
+
+                            for (i in 0 until chunks) {
+
+                                val part = pieces[i]
+
+                                if (part?.isNotEmpty() == true) {
+
+                                    result.append(part)
+
+                                    if (DEBUG.get()) {
+
+                                        Console.log(
+                                            "$tag Chunk :: Loaded chunk = ${i + 1} / $chunks"
+                                        )
+                                    }
+                                }
+                            }
+
+                            callback.onCompleted(result.toString())
+                        }
+                    }
+
+                    override fun onFailure(error: Throwable) {
+
+                        Console.error("$tag FAILED :: Error='$error'")
+                        callback.onFailure(error)
+                    }
+                }
+
+                if (DEBUG.get()) {
+
+                    Console.log("$tag Calling do get")
+                }
+
+                doGetAsync("${key}_$KEY_CHUNKS", doGetCallback)
+
+            } catch (e: Throwable) {
+
+                Console.error("$tag FAILED :: Error='$e'")
+                callback.onFailure(e)
             }
-
-        } catch (e: Throwable) {
-
-            recordException(e)
         }
-
-        return ""
     }
 
     override fun delete(key: String?): Boolean {
 
-        val tag = "Delete :: By key :: $key ::"
+        val tag = "$TAG Delete :: By key :: $key ::"
 
         if (isEmpty(key)) {
 
@@ -412,7 +438,7 @@ object DBStorage : Storage<String> {
         if (DEBUG.get()) Console.log("$tag START")
 
         val result = AtomicBoolean()
-        val latch = CountDownLatch(1)
+        val latch = CountDownLatch(1, "DbStorage.delete(key='$key')")
 
         withDb { db ->
 
@@ -436,18 +462,11 @@ object DBStorage : Storage<String> {
 
                         try {
 
-                            val res = (db?.delete(table, selection, selectionArgs) ?: 0) > 0
+                            val rowsCount = db?.delete(table, selection, selectionArgs) ?: 0
 
-                            if (res) {
+                            if (DEBUG.get()) Console.log("$tag END :: Rows affected = $rowsCount")
 
-                                if (DEBUG.get()) Console.log("$tag END")
-
-                            } else {
-
-                                Console.error("$tag FAILED")
-                            }
-
-                            return res
+                            return true
 
                         } catch (e: Throwable) {
 
@@ -474,19 +493,30 @@ object DBStorage : Storage<String> {
             latch.countDown()
         }
 
-        latch.await()
+        try {
+
+            if (!latch.await(DB_OPERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+
+                Console.error("Database operation timed out")
+            }
+
+        } catch (e: InterruptedException) {
+
+            Thread.currentThread().interrupt()
+            Console.error("Database operation interrupted", e)
+        }
 
         return result.get()
     }
 
     override fun deleteAll(): Boolean {
 
-        val tag = "Delete :: All ::"
+        val tag = "$TAG Delete :: All ::"
 
         if (DEBUG.get()) Console.log("$tag START")
 
         val result = AtomicBoolean()
-        val latch = CountDownLatch(1)
+        val latch = CountDownLatch(1, "DbStorage.DeleteAll")
 
         withDb { db ->
 
@@ -542,22 +572,33 @@ object DBStorage : Storage<String> {
             latch.countDown()
         }
 
-        latch.await()
+        try {
+
+            if (!latch.await(DB_OPERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+
+                Console.error("Database operation timed out")
+            }
+
+        } catch (e: InterruptedException) {
+
+            Thread.currentThread().interrupt()
+            Console.error("Database operation interrupted", e)
+        }
 
         return result.get()
     }
 
     private fun deleteDatabase(): Boolean {
 
-        val tag = "Delete :: Database ::"
+        val tag = "$TAG Delete :: Database ::"
 
         if (DEBUG.get()) Console.log("$tag START")
 
         try {
 
             val dbName = dbHelper.databaseName
-            val context = dbHelper.takeContext()
-            val result = context.deleteDatabase(dbName)
+            val contextRef = dbHelper.takeContext()
+            val result = contextRef.deleteDatabase(dbName)
 
             if (result) {
 
@@ -565,33 +606,6 @@ object DBStorage : Storage<String> {
 
                     "$tag END: DB '$dbName' has been deleted"
                 )
-
-                if (prefs?.delete(DATABASE_NAME_SUFFIX_KEY) != true) {
-
-                    Console.error("Error deleting key preferences: $DATABASE_NAME_SUFFIX_KEY")
-                }
-
-                if (prefs?.delete(TABLE_) != true) {
-
-                    Console.error("Error deleting key preferences: $TABLE_")
-                }
-
-                if (prefs?.delete(COLUMN_KEY_) != true) {
-
-                    Console.error("Error deleting key preferences: $COLUMN_KEY_")
-                }
-
-                if (prefs?.delete(COLUMN_VALUE_) != true) {
-
-                    Console.error("Error deleting key preferences: $COLUMN_VALUE_")
-                }
-
-                val dbKey = "$DATABASE_NAME.$DATABASE_VERSION"
-
-                if (prefs?.delete(dbKey) != true) {
-
-                    Console.error("Error deleting key preferences: $dbKey")
-                }
 
             } else {
 
@@ -614,15 +628,31 @@ object DBStorage : Storage<String> {
         return false
     }
 
-    override fun contains(key: String?): Boolean {
+    override fun contains(key: String?, callback: OnObtain<Boolean?>) {
 
-        return isNotEmpty(get(key))
+        get(
+
+            key,
+
+            object : OnObtain<String?> {
+
+                override fun onCompleted(data: String?) {
+
+                    callback.onCompleted(data?.isNotEmpty() == true)
+                }
+
+                override fun onFailure(error: Throwable) {
+
+                    callback.onFailure(error)
+                }
+            }
+        )
     }
 
     override fun count(): Long {
 
         val result = AtomicLong()
-        val latch = CountDownLatch(1)
+        val latch = CountDownLatch(1, "DbStorage.count")
 
         withDb { db ->
 
@@ -639,21 +669,28 @@ object DBStorage : Storage<String> {
 
                 val projection = arrayOf(BaseColumns._ID, columnKey, columnValue)
 
-                val cursor = db?.query(
+                var cursor: Cursor? = null
 
-                    table,
-                    projection,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null
-                )
+                try {
 
-                val res = cursor?.count?.toLong() ?: 0
-                result.set(res)
+                    cursor = db?.query(
 
-                cursor?.close()
+                        table,
+                        projection,
+                        null,
+                        null,
+                        null,
+                        null,
+                        null
+                    )
+
+                    val res = cursor?.count?.toLong() ?: 0
+                    result.set(res)
+
+                } finally {
+
+                    cursor?.close()
+                }
 
             } catch (e: Throwable) {
 
@@ -663,12 +700,24 @@ object DBStorage : Storage<String> {
             latch.countDown()
         }
 
-        latch.await()
+        try {
+
+            if (!latch.await(DB_OPERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+
+                Console.error("Database operation timed out")
+            }
+
+        } catch (e: InterruptedException) {
+
+            Thread.currentThread().interrupt()
+            Console.error("Database operation interrupted", e)
+        }
 
         return result.get()
     }
 
-    private abstract class LocalDBStorageOperation<T>(db: SQLiteDatabase?) : DBStorageOperation<T>(db)
+    private abstract class LocalDBStorageOperation<T>(db: SQLiteDatabase?) :
+        DBStorageOperation<T>(db)
 
     private fun <T> transact(operation: DBStorageOperation<T>): T? {
 
@@ -708,7 +757,7 @@ object DBStorage : Storage<String> {
         return success
     }
 
-    private fun withDb(doWhat: (db: SQLiteDatabase?) -> Unit) {
+    private fun withDb(tag: String = "", doWhat: (db: SQLiteDatabase?) -> Unit) {
 
         exec(
 
@@ -716,40 +765,165 @@ object DBStorage : Storage<String> {
 
         ) {
 
-            var tag = "With DB ::"
+            var tagMsg = "$tag With DB ::".trim()
 
             try {
 
-                val db = dbHelper.writableDatabase
+                if (!dbAccessSemaphore.tryAcquire(DB_OPERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
 
-                tag = "$tag db = ${db.hashCode()} ::"
+                    Console.error("$tagMsg Database access timeout - too many concurrent operations")
+                    return@exec
+                }
 
-                if (DEBUG.get()) Console.log("$tag START")
+                try {
 
-                db.let {
+                    val db = dbHelper.writableDatabase
+                    tagMsg = "$tagMsg db = ${db.hashCode()} ::"
+
+                    if (DEBUG.get()) Console.log("$tagMsg START")
 
                     if (db.isOpen) {
 
-                        if (DEBUG.get()) Console.log("$tag EXECUTING")
+                        if (DEBUG.get()) Console.log("$tagMsg EXECUTING")
 
                         executor.execute {
 
-                            doWhat(db)
+                            try {
 
-                            if (DEBUG.get()) Console.log("$tag EXECUTED")
+                                doWhat(db)
+
+                            } finally {
+
+                                dbAccessSemaphore.release()
+                            }
+
+                            if (DEBUG.get()) Console.log("$tagMsg EXECUTED")
                         }
 
                     } else {
 
-                        Console.warning("$tag DB is not open")
+                        Console.warning("$tagMsg DB is not open")
+                        dbAccessSemaphore.release()
                     }
+
+                } catch (e: Throwable) {
+
+                    dbAccessSemaphore.release()
+                    throw e
                 }
+
+            } catch (_: InterruptedException) {
+
+                Thread.currentThread().interrupt()
+                Console.error("$tagMsg Interrupted while waiting for database access")
 
             } catch (e: Throwable) {
 
-                Console.error("$tag ERROR ::", e.message ?: "Unknown error")
-
+                Console.error("$tagMsg ERROR ::", e.message ?: "Unknown error")
                 Console.error(e)
+            }
+        }
+    }
+
+    private fun doSchedule(key: String?, value: String): Boolean {
+
+        if (key == null) return false
+
+        return scheduleAccessLock.write {
+            try {
+
+                if (schedule.size >= MAX_SCHEDULE_SIZE) {
+
+                    Console.error("Schedule queue is full. Rejecting new entries to prevent memory issues.")
+                    return@write false
+                }
+
+                schedule[key] = value
+                doProcess()
+
+                true
+
+            } catch (e: Throwable) {
+
+                recordException(e)
+                false
+            }
+        }
+    }
+
+    private fun doProcess() {
+
+        exec {
+
+            if (processing.get()) {
+
+                return@exec
+            }
+
+            processing.set(true)
+
+            try {
+
+                scheduleAccessLock.read {
+
+                    if (schedule.isEmpty()) {
+
+                        if (DEBUG.get()) {
+
+                            Console.log("Schedule is empty, nothing to process")
+                        }
+
+                        return@exec
+                    }
+                }
+
+                val entriesToProcess = scheduleAccessLock.read {
+
+                    schedule.toMap()
+                }
+
+                val successfulKeys = mutableSetOf<String>()
+
+                entriesToProcess.forEach { (key, value) ->
+
+                    if (doPut(key, value)) {
+
+                        successfulKeys.add(key)
+
+                    } else {
+
+                        if (DEBUG.get()) {
+
+                            Console.warning("Put :: Failed :: Key='$key' :: Will retry later")
+                        }
+                    }
+                }
+
+                if (successfulKeys.isNotEmpty()) {
+
+                    scheduleAccessLock.write {
+
+                        successfulKeys.forEach { key ->
+
+                            schedule.remove(key)
+                        }
+                    }
+                }
+
+                scheduleAccessLock.read {
+
+                    if (schedule.isEmpty()) {
+
+                        if (DEBUG.get()) {
+
+                            Console.log("Schedule is empty, everything is processed")
+                        }
+                    }
+                }
+
+            } finally {
+
+                processing.set(false)
             }
         }
     }
@@ -761,26 +935,20 @@ object DBStorage : Storage<String> {
             return false
         }
 
-        val tag = "Put :: DO :: $key :: column_key = $columnValue :: column_value = $columnValue ::"
+        val tag =
+            "$TAG Put :: DO :: $key :: column_key = $columnValue :: column_value = $columnValue ::"
 
         if (DEBUG.get()) Console.log("$tag START")
 
-        if (isOnMainThread()) {
-
-            val e = IllegalArgumentException("Do put from the main thread")
-            Console.error(e)
-        }
-
         val result = AtomicBoolean()
-        val latch = CountDownLatch(1)
+        val cDown = CountDownLatch(1, "DBStorage.doPut(key='$key')")
 
         withDb { db ->
 
             if (db?.isOpen == false) {
 
                 Console.warning("DB is not open")
-
-                latch.countDown()
+                cDown.countDown()
 
                 return@withDb
             }
@@ -815,21 +983,19 @@ object DBStorage : Storage<String> {
 
                                 if (DEBUG.get()) Console.log(
 
-                                    "$tag END: rowsUpdated = $rowsUpdated, " +
-                                            "length = ${value.length}"
+                                    "$tag END: rowsUpdated = $rowsUpdated, length = ${value.length}"
                                 )
 
                                 return true
                             }
 
-                            val rowsInserted = (db?.insert(table(), null, values) ?: 0)
+                            val rowsInserted = db?.insert(table(), null, values) ?: -1
 
                             if (rowsInserted > 0) {
 
                                 if (DEBUG.get()) Console.log(
 
-                                    "$tag END: rowsInserted = $rowsInserted, " +
-                                            "length = ${value.length}"
+                                    "$tag END: rowsInserted = $rowsInserted, length = ${value.length}"
                                 )
 
                                 return true
@@ -838,14 +1004,12 @@ object DBStorage : Storage<String> {
                         } catch (e: Throwable) {
 
                             Console.error(tag, e.message ?: "Unknown error")
-
                             Console.error(e)
                         }
 
                         Console.error(
 
-                            "$tag END :: Nothing was inserted or updated, " +
-                                    "length = ${value.length}"
+                            "$tag END :: Nothing was inserted or updated, length = ${value.length}"
                         )
 
                         return false
@@ -855,117 +1019,148 @@ object DBStorage : Storage<String> {
             ) ?: false
 
             result.set(res)
-
-            latch.countDown()
-        }
-
-        latch.await()
-
-        return result.get()
-    }
-
-    private fun doGet(key: String?): String {
-
-        if (isEmpty(key)) {
-
-            return ""
-        }
-
-        if (isOnMainThread()) {
-
-            val e = IllegalArgumentException("Do get from the main thread")
-            Console.error(e)
-        }
-
-        var result = ""
-        val selectionArgs = arrayOf(key)
-        val selection = "$columnKey = ?"
-        val latch = CountDownLatch(1)
-        val projection = arrayOf(BaseColumns._ID, columnKey, columnValue)
-        val tag = "Get :: DO :: key = $key :: column_key = $columnValue :: column_value = $columnValue ::"
-
-        if (DEBUG.get()) Console.log("$tag START")
-
-        withDb { db ->
-
-            if (db?.isOpen == false) {
-
-                Console.warning("DB is not open")
-
-                latch.countDown()
-
-                return@withDb
-            }
-
-            try {
-
-                val cursor = db?.query(
-
-                    table,
-                    projection,
-                    selection,
-                    selectionArgs,
-                    null,
-                    null,
-                    null
-                )
-
-                cursor?.let {
-
-                    with(it) {
-
-                        while (moveToNext() && isEmpty(result)) {
-
-                            result = getString(getColumnIndexOrThrow(columnValue))
-                        }
-                    }
-                }
-
-                cursor?.close()
-
-            } catch (e: Throwable) {
-
-                Console.error(
-
-                    "$tag SQL args :: Selection: $selection, Selection args:" +
-                            " ${selectionArgs.toMutableList()}, projection: " +
-                            "${projection.toMutableList()}", e.message ?: "Unknown error"
-                )
-
-                Console.error(e)
-            }
-
-            if (isNotEmpty(result)) {
-
-                if (DEBUG.get()) Console.log("$tag END")
-
-            } else {
-
-                if (DEBUG.get()) Console.log("$tag END: Nothing found")
-            }
-
-            latch.countDown()
+            cDown.countDown()
         }
 
         try {
 
-            val start = System.currentTimeMillis()
+            if (!cDown.await(DB_OPERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
 
-            if (!latch.await(60, TimeUnit.SECONDS)) {
-
-                val e = TimeoutException(
-
-                    "Latch has timed out after ${System.currentTimeMillis() - start} millis"
-                )
-
-                recordException(e)
+                Console.error("$tag Database operation timed out")
+                return false
             }
 
-        } catch (e: Throwable) {
+        } catch (e: InterruptedException) {
 
-            recordException(e)
+            Thread.currentThread().interrupt()
+            Console.error("$tag Database operation interrupted", e)
+            return false
         }
 
-        return result
+        return result.get()
+    }
+
+    private fun doGet(key: String?): String? {
+
+        if (isOnMainThread()) {
+
+            val e = IllegalArgumentException("Do get from the main thread")
+            recordException(e)
+            throw e
+        }
+
+        return sync("DBStorage.doGet.$key", "") { callback ->
+
+            doGetAsync(key, callback)
+        }
+    }
+
+    private fun doGetAsync(key: String?, getterCallback: OnObtain<String?>) {
+
+        val tag = "$TAG Do get async :: Key='$key' ::"
+
+        if (isEmpty(key)) {
+
+            val e = IllegalArgumentException("Empty key")
+            Console.error("$tag FAILED :: Error='$e'")
+            getterCallback.onFailure(e)
+            return
+        }
+
+        key?.let {
+
+            if (DEBUG.get()) {
+
+                Console.log("$tag START")
+            }
+
+            exec(
+
+                onRejected = { e ->
+
+                    Console.error("$tag REJECTED")
+
+                    getterCallback.onFailure(e)
+                }
+
+            ) {
+
+                if (DEBUG.get()) Console.log("$tag STARTED")
+
+                withDb(tag) { db ->
+
+                    if (DEBUG.get()) Console.log("$tag Got DB")
+
+                    var result = ""
+                    val selection = "$columnKey = ?"
+                    val selectionArgs = arrayOf(key)
+                    val projection = arrayOf(BaseColumns._ID, columnKey, columnValue)
+
+                    if (db?.isOpen == false) {
+
+                        val e = IOException("DB is not open")
+                        Console.error("$tag FAILED :: Error='${e.message}'")
+                        getterCallback.onFailure(e)
+                        return@withDb
+                    }
+
+                    var cursor: Cursor? = null
+
+                    try {
+
+                        cursor = db?.query(
+
+                            table,
+                            projection,
+                            selection,
+                            selectionArgs,
+                            null,
+                            null,
+                            null
+                        )
+
+                        cursor?.let {
+
+                            with(it) {
+
+                                while (moveToNext() && isEmpty(result)) {
+
+                                    try {
+
+                                        val idx = getColumnIndexOrThrow(columnValue)
+                                        result = getString(idx) ?: ""
+
+                                    } catch (e: Throwable) {
+
+                                        getterCallback.onFailure(e)
+                                        return@withDb
+                                    }
+                                }
+                            }
+                        }
+
+                        cursor?.close()
+
+                    } catch (e: Throwable) {
+
+                        getterCallback.onFailure(e)
+                        return@withDb
+
+                    } finally {
+
+                        try {
+
+                            cursor?.close()
+
+                        } catch (e: Throwable) {
+
+                            recordException(e)
+                        }
+                    }
+
+                    getterCallback.onCompleted(result)
+                }
+            }
+        }
     }
 }

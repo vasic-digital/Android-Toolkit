@@ -11,22 +11,29 @@ abstract class Identifiable<I> {
     @SerializedName("id")
     private var id: I? = null
 
-    @JsonCreator constructor()
+    @JsonCreator
+    constructor()
 
     @Throws(ClassCastException::class)
     constructor(data: LinkedTreeMap<String, Any>) : this()
 
+    @Synchronized
     open fun getId(): I? {
 
-        if (id == null) {
+        id?.let {
 
-            setId(initializeId())
+            return it
         }
+
+        id = initializeId()
 
         return id
     }
 
-    fun setId(id: I) {
+    @Synchronized
+    fun takeId() = id
+
+    open fun setId(id: I) {
 
         this.id = id
     }
